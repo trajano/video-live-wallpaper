@@ -14,6 +14,7 @@ A small Android app that lets you pick any video or animated GIF from your devic
 - Adjustable playback speed (0.25x–2.0x)
 - Fill (crop to cover the screen) or Fit (show the whole frame, letterboxed if needed) scaling, shown in both the preview and the wallpaper
 - Optional Perspective Zoom for video and GIF wallpapers: standard 15°, extreme 80°, or any maximum angle from 1° to 89°
+- Experimental depth parallax for [depth-enhanced MP4s](desktop-depth/README.md)
 - Portrait phone videos display the right way up
 - One-tap wallpaper setting through Android's own live wallpaper picker
 - No ads, no analytics, no network access of any kind
@@ -24,6 +25,29 @@ A small Android app that lets you pick any video or animated GIF from your devic
 - **GitHub:** download the APK from the [Releases](https://github.com/codeg0blin/video-live-wallpaper/releases) page.
 
 Requires Android 8.0 (API 26) or newer.
+
+## Try depth parallax
+
+**Status: abandoned experiment.** The phone trial did not meet expectations.
+
+Copy a two-track MP4 from the [desktop depth preprocessor](desktop-depth/README.md)
+to the phone. Select the video in the app, enable **Depth effect**, and tap
+**Set Wallpaper**. Tilt the phone in the system live wallpaper preview. The
+in-app setup preview shows the colour video.
+
+Use **Depth settings** to adjust strength, convergence or smoothing, or enable
+**Show decoded depth** to check alignment. The existing tilt button sets
+the maximum angle, including the Extreme preset. High settings can stretch
+objects near depth boundaries. Turn off the diagnostic before applying
+the wallpaper if you want the colour effect.
+
+Depth mode uses two hardware video decoders. If either decoder is unavailable,
+the app falls back to its ordinary playback path. The depth player releases
+both decoders when the wallpaper is hidden and restarts from the beginning
+when visible again. Try HEVC first or generate an 8-bit H.264 depth track
+for devices with limited HEVC support.
+
+Build a side-by-side trial APK with `./gradlew :app:assembleDebug -PdepthTrial`.
 
 ## How it works
 

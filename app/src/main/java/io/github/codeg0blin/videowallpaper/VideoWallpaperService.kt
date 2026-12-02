@@ -113,6 +113,7 @@ class VideoWallpaperService : WallpaperService() {
         private var drawnRoll = 0f
         private var lastTiltDrawAt = 0L
         private var maxTiltDegrees = DEFAULT_MAX_TILT_DEGREES
+        private var tiltResponse = 0.25f
 
         // GIF playback (issue #2). gifPlayer is only touched on the render
         // thread; everything that changes it is posted to renderHandler.
@@ -120,6 +121,8 @@ class VideoWallpaperService : WallpaperService() {
         // that is still in flight when the selection changes (or the surface
         // goes away) discards its result instead of starting stale playback.
         private var gifPlayer: GifPlayer? = null
+        private var depthAttempt = false
+        private var resumeDepth = false
 
         @Volatile
         private var prepareGeneration = 0
@@ -149,11 +152,12 @@ class VideoWallpaperService : WallpaperService() {
                 return@Runnable
             }
             val player = mediaPlayer
+            val depth = r.depthPlayback
             r.drawFrame(
                 holder.surfaceFrame.width(),
                 holder.surfaceFrame.height(),
-                player?.let { if (weBelieveStarted || it.isPlaying) it.videoWidth else 0 } ?: 0,
-                player?.let { if (weBelieveStarted || it.isPlaying) it.videoHeight else 0 } ?: 0
+                depth?.width ?: player?.let { if (weBelieveStarted || it.isPlaying) it.videoWidth else 0 } ?: 0,
+                depth?.height ?: player?.let { if (weBelieveStarted || it.isPlaying) it.videoHeight else 0 } ?: 0
             )
         }
 
@@ -235,12 +239,16 @@ class VideoWallpaperService : WallpaperService() {
             updateTiltSensor()
             if (isVisible) {
                 startDrawLoopIfVisible()
-                if (recoveryNeeded && surfaceInitialized) {
+                if ((recoveryNeeded || resumeDepth) && surfaceInitialized) {
                     currentHolder?.let { preparePlayer(it) }
                 }
             } else {
                 stopDrawLoop()
                 recoveryHandler.removeCallbacks(recoveryRunnable)
+                if (depthAttempt) {
+                    releasePlayer()
+                    resumeDepth = true
+                }
             }
             renderHandler?.post {
                 if (isVisible) gifPlayer?.start() else gifPlayer?.pause()
@@ -320,18 +328,28 @@ class VideoWallpaperService : WallpaperService() {
          * or scaling mode mid-playback.
          */
         override fun onSharedPreferenceChanged(sharedPreferences: SharedPreferences?, key: String?) {
-            if (key == PREF_PERSPECTIVE_ENABLED || key == PREF_MAX_TILT_DEGREES) {
+            if (key == PREF_PERSPECTIVE_ENABLED || key == PREF_MAX_TILT_DEGREES || key == PREF_DEPTH_SMOOTHING) {
                 updateTiltSensor()
                 return
             }
             val holder = currentHolder ?: return
             when (key) {
+                PREF_DEPTH_ENABLED -> preparePlayer(holder)
+                PREF_DEPTH_STRENGTH, PREF_DEPTH_CONVERGENCE, PREF_DEPTH_DIAGNOSTIC -> {
+                    renderHandler?.post {
+                        renderer?.let(::applyDepthSettings)
+                        drawFrameRunnable.run()
+                    }
+                }
                 PREF_PLAYBACK_SPEED -> {
                     // Speed can be applied to the running player without re-preparing.
                     val speed = sharedPreferences?.getFloat(PREF_PLAYBACK_SPEED, DEFAULT_SPEED)
                         ?: DEFAULT_SPEED
                     mediaPlayer?.let { applySpeed(it, speed) }
-                    renderHandler?.post { gifPlayer?.setSpeed(speed) }
+                    renderHandler?.post {
+                        gifPlayer?.setSpeed(speed)
+                        renderer?.depthPlayback?.changeSpeed(speed)
+                    }
                 }
                 PREF_SCALING_MODE -> {
                     // Unlike video URI, scaling mode doesn't need a full
@@ -343,7 +361,7 @@ class VideoWallpaperService : WallpaperService() {
                         handler.post {
                             applyScalingModePref()
                             // A paused or single-frame GIF won't redraw on its own.
-                            if (gifPlayer != null) drawFrameRunnable.run()
+                            if (gifPlayer != null || renderer?.depthPlayback != null) drawFrameRunnable.run()
                         }
                     }
                 }
@@ -358,7 +376,12 @@ class VideoWallpaperService : WallpaperService() {
         private fun updateTiltSensor() {
             maxTiltDegrees = (prefs?.getInt(PREF_MAX_TILT_DEGREES, DEFAULT_MAX_TILT_DEGREES)
                 ?: DEFAULT_MAX_TILT_DEGREES).coerceIn(1, MAX_TILT_DEGREES)
-            val enabled = prefs?.getBoolean(PREF_PERSPECTIVE_ENABLED, false) == true
+            tiltResponse = if (depthAttempt) {
+                1f - (prefs?.getInt(PREF_DEPTH_SMOOTHING, 75) ?: 75).coerceIn(0, 95) / 100f
+            } else {
+                0.25f
+            }
+            val enabled = depthAttempt || prefs?.getBoolean(PREF_PERSPECTIVE_ENABLED, false) == true
             if (!enabled || !visible || currentHolder == null) {
                 stopTiltSensor()
                 return
@@ -420,8 +443,8 @@ class VideoWallpaperService : WallpaperService() {
             }
             val targetPitch = TiltMath.mapAngle(pitch, referencePitch, maxTiltDegrees)
             val targetRoll = TiltMath.mapAngle(roll, referenceRoll, maxTiltDegrees)
-            filteredPitch += (targetPitch - filteredPitch) * 0.25f
-            filteredRoll += (targetRoll - filteredRoll) * 0.25f
+            filteredPitch += (targetPitch - filteredPitch) * tiltResponse
+            filteredRoll += (targetRoll - filteredRoll) * tiltResponse
             if (abs(filteredPitch - drawnPitch) < 0.001f &&
                 abs(filteredRoll - drawnRoll) < 0.001f) return
             val now = SystemClock.uptimeMillis()
@@ -463,7 +486,7 @@ class VideoWallpaperService : WallpaperService() {
             recoveryAttempts = 0
         }
 
-        private fun preparePlayer(holder: SurfaceHolder) {
+        private fun preparePlayer(holder: SurfaceHolder, allowDepth: Boolean = true) {
             recoveryHandler.removeCallbacks(recoveryRunnable)
             recoveryNeeded = false
             releasePlayer()
@@ -507,6 +530,45 @@ class VideoWallpaperService : WallpaperService() {
                 return
             }
 
+            if (allowDepth && prefs?.getBoolean(PREF_DEPTH_ENABLED, false) == true) {
+                val handler = renderHandler
+                val r = renderer
+                val surface = r?.getVideoInputSurface()
+                if (handler != null && r != null && surface != null) {
+                    if (!visible) {
+                        resumeDepth = true
+                        return
+                    }
+                    depthAttempt = true
+                    updateTiltSensor()
+                    val generation = prepareGeneration
+                    val fallback = Runnable {
+                        if (generation == prepareGeneration && currentHolder === holder) {
+                            preparePlayer(holder, allowDepth = false)
+                        }
+                    }
+                    handler.post {
+                        if (generation != prepareGeneration || !visible) return@post
+                        val playback = DepthPlayback.open(applicationContext, uri, surface, handler) { failed ->
+                            if (r.depthPlayback === failed) r.replaceDepthPlayback(null)
+                            recoveryHandler.post(fallback)
+                        }
+                        if (generation != prepareGeneration || !visible) {
+                            playback?.close()
+                            return@post
+                        }
+                        if (playback == null) {
+                            recoveryHandler.post(fallback)
+                        } else {
+                            applyDepthSettings(r)
+                            r.replaceDepthPlayback(playback)
+                            playback.start(prefs?.getFloat(PREF_PLAYBACK_SPEED, DEFAULT_SPEED) ?: DEFAULT_SPEED)
+                        }
+                    }
+                    return
+                }
+            }
+            updateTiltSensor()
             try {
                 val player = MediaPlayer()
                 mediaPlayer = player
@@ -554,6 +616,12 @@ class VideoWallpaperService : WallpaperService() {
                 releasePlayer()
                 scheduleRecovery()
             }
+        }
+
+        private fun applyDepthSettings(renderer: VideoFrameRenderer) {
+            renderer.depthStrength = (prefs?.getInt(PREF_DEPTH_STRENGTH, 100) ?: 100).coerceIn(0, 250) / 100f
+            renderer.depthConvergence = (prefs?.getInt(PREF_DEPTH_CONVERGENCE, 50) ?: 50).coerceIn(0, 100) / 100f
+            renderer.showDepthTexture = prefs?.getBoolean(PREF_DEPTH_DIAGNOSTIC, false) == true
         }
 
         /**
@@ -713,9 +781,13 @@ class VideoWallpaperService : WallpaperService() {
             // active GIF player on the render thread that owns it. If there
             // is no render thread any more, nothing else can be using it.
             prepareGeneration++
+            depthAttempt = false
+            resumeDepth = false
             val gifHandler = renderHandler
             if (gifHandler != null) {
+                val r = renderer
                 gifHandler.post {
+                    r?.replaceDepthPlayback(null)
                     gifPlayer?.release()
                     gifPlayer = null
                 }
@@ -748,6 +820,11 @@ class VideoWallpaperService : WallpaperService() {
         const val PREF_PLAYBACK_SPEED = "playback_speed"
         const val PREF_SCALING_MODE = "scaling_mode"
         const val PREF_PERSPECTIVE_ENABLED = "perspective_enabled"
+        const val PREF_DEPTH_ENABLED = "depth_enabled"
+        const val PREF_DEPTH_STRENGTH = "depth_strength"
+        const val PREF_DEPTH_CONVERGENCE = "depth_convergence"
+        const val PREF_DEPTH_SMOOTHING = "depth_smoothing"
+        const val PREF_DEPTH_DIAGNOSTIC = "depth_diagnostic"
         const val PREF_MAX_TILT_DEGREES = "perspective_max_tilt_degrees"
         const val DEFAULT_MAX_TILT_DEGREES = 15
         const val EXTREME_TILT_DEGREES = 80

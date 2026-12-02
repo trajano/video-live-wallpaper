@@ -53,6 +53,22 @@ class VideoFrameRenderer {
     private var textureUniformHandle: Int = -1
     private var texMatrixHandle: Int = -1
     private var tiltUniformHandle: Int = -1
+    private var depthTextureHandle = -1
+    private var depthMatrixHandle = -1
+    private var depthShiftHandle = -1
+    private var depthConvergenceHandle = -1
+    private var depthModeHandle = -1
+    private var fragmentColourMatrixHandle = -1
+    internal var depthPlayback: DepthPlayback? = null
+        private set
+    var depthStrength = 1f
+    var depthConvergence = 0.5f
+    var showDepthTexture = false
+
+    internal fun replaceDepthPlayback(playback: DepthPlayback?) {
+        depthPlayback?.close()
+        depthPlayback = playback
+    }
 
     // SurfaceTexture's transform for the latest video frame. It carries the
     // video's rotation tag (portrait phone clips are usually stored sideways
@@ -303,8 +319,22 @@ class VideoFrameRenderer {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
         GLES20.glUseProgram(shaderProgram)
-        GLES20.glUniform2f(tiltUniformHandle, tiltX, tiltY)
+        val playback = depthPlayback
+        val useDepth = playback?.useDepth(texture.timestamp) == true
+        GLES20.glUniform2f(tiltUniformHandle, if (playback == null) tiltX else 0f, if (playback == null) tiltY else 0f)
         GLES20.glUniformMatrix4fv(texMatrixHandle, 1, false, texMatrix, 0)
+        GLES20.glUniformMatrix4fv(fragmentColourMatrixHandle, 1, false, texMatrix, 0)
+        GLES20.glUniform1i(depthModeHandle, if (!useDepth) 0 else if (showDepthTexture) 2 else 1)
+        if (useDepth && playback != null) {
+            GLES20.glUniformMatrix4fv(depthMatrixHandle, 1, false, playback.transform, 0)
+            GLES20.glUniform2f(depthShiftHandle,
+                kotlin.math.sin(tiltY) * depthStrength * 0.125f,
+                kotlin.math.sin(tiltX) * depthStrength * 0.125f)
+            GLES20.glUniform1f(depthConvergenceHandle, depthConvergence)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, playback.textureId)
+        }
+        GLES20.glUniform1i(depthTextureHandle, if (useDepth) 1 else 0)
 
         val buffer = vertexBuffer ?: return
         buffer.position(0)
@@ -463,6 +493,12 @@ class VideoFrameRenderer {
         textureUniformHandle = GLES20.glGetUniformLocation(program, "uTexture")
         texMatrixHandle = GLES20.glGetUniformLocation(program, "uTexMatrix")
         tiltUniformHandle = GLES20.glGetUniformLocation(program, "uTilt")
+        depthTextureHandle = GLES20.glGetUniformLocation(program, "uDepth")
+        depthMatrixHandle = GLES20.glGetUniformLocation(program, "uDepthMatrix")
+        depthShiftHandle = GLES20.glGetUniformLocation(program, "uDepthShift")
+        depthConvergenceHandle = GLES20.glGetUniformLocation(program, "uConvergence")
+        depthModeHandle = GLES20.glGetUniformLocation(program, "uDepthMode")
+        fragmentColourMatrixHandle = GLES20.glGetUniformLocation(program, "uColourMatrix")
         if (positionHandle < 0 || texCoordHandle < 0 || textureUniformHandle < 0 || texMatrixHandle < 0 || tiltUniformHandle < 0) {
             Log.e(TAG, "Failed to get shader attribute/uniform locations")
             return false
@@ -691,6 +727,7 @@ class VideoFrameRenderer {
     }
 
     private fun releaseInternal() {
+        replaceDepthPlayback(null)
         videoSurface?.release()
         videoSurface = null
         videoSurfaceTexture?.release()
@@ -797,6 +834,7 @@ class VideoFrameRenderer {
             uniform mat4 uTexMatrix;
             uniform vec2 uTilt;
             varying vec2 vTexCoord;
+            varying mediump vec2 vDepthCoord;
             void main() {
                 float pitch = sin(uTilt.x);
                 float yaw = sin(uTilt.y);
@@ -806,6 +844,7 @@ class VideoFrameRenderer {
                     + 0.08 * vec2(yaw, pitch);
                 gl_Position = vec4(aPosition * depth, 0.0, depth);
                 vTexCoord = (uTexMatrix * vec4(uv.x, 1.0 - uv.y, 0.0, 1.0)).xy;
+                vDepthCoord = vec2(aTexCoord.x, 1.0 - aTexCoord.y);
             }
         """
 
@@ -826,9 +865,30 @@ class VideoFrameRenderer {
             #extension GL_OES_EGL_image_external : require
             precision mediump float;
             varying vec2 vTexCoord;
+            varying mediump vec2 vDepthCoord;
             uniform samplerExternalOES uTexture;
+            uniform samplerExternalOES uDepth;
+            uniform mat4 uColourMatrix;
+            uniform mat4 uDepthMatrix;
+            uniform vec2 uDepthShift;
+            uniform float uConvergence;
+            uniform int uDepthMode;
             void main() {
-                gl_FragColor = texture2D(uTexture, vTexCoord);
+                if (uDepthMode == 0) {
+                    gl_FragColor = texture2D(uTexture, vTexCoord);
+                    return;
+                }
+                float edgeTravel = max(abs(uDepthShift.x), abs(uDepthShift.y));
+                float inset = edgeTravel * max(uConvergence, 1.0 - uConvergence);
+                vec2 uv = mix(vec2(inset), vec2(1.0 - inset), vDepthCoord);
+                vec2 depthUv = (uDepthMatrix * vec4(uv, 0.0, 1.0)).xy;
+                float depth = clamp(texture2D(uDepth, depthUv).g, 0.0, 1.0);
+                if (uDepthMode == 2) {
+                    gl_FragColor = vec4(vec3(depth), 1.0);
+                    return;
+                }
+                uv -= uDepthShift * (depth - uConvergence);
+                gl_FragColor = texture2D(uTexture, (uColourMatrix * vec4(uv, 0.0, 1.0)).xy);
             }
         """
     }

@@ -14,6 +14,7 @@ import android.os.Looper
 import android.view.View
 import android.view.Gravity
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -88,6 +89,7 @@ class MainActivity : AppCompatActivity() {
         setupSpeedControl()
         setupCropControl()
         setupPerspectiveControls()
+        setupDepthControls()
         restoreSelection()
 
         binding.pickButton.setOnClickListener {
@@ -198,9 +200,69 @@ class MainActivity : AppCompatActivity() {
         updateTiltSettingsLabel()
         binding.perspectiveSwitch.setOnCheckedChangeListener { _, checked ->
             prefs.edit().putBoolean(VideoWallpaperService.PREF_PERSPECTIVE_ENABLED, checked).apply()
-            binding.tiltSettingsButton.isEnabled = checked
+            updateTiltButtonEnabled()
         }
         binding.tiltSettingsButton.setOnClickListener { showTiltSettings() }
+    }
+
+    private fun setupDepthControls() {
+        binding.depthSwitch.isChecked = prefs.getBoolean(VideoWallpaperService.PREF_DEPTH_ENABLED, false)
+        binding.depthSettingsButton.isEnabled = binding.depthSwitch.isChecked
+        binding.depthSwitch.setOnCheckedChangeListener { _, enabled ->
+            prefs.edit().putBoolean(VideoWallpaperService.PREF_DEPTH_ENABLED, enabled).apply()
+            binding.depthSettingsButton.isEnabled = enabled
+            updateTiltButtonEnabled()
+        }
+        binding.depthSettingsButton.setOnClickListener { showDepthSettings() }
+    }
+
+    private fun updateTiltButtonEnabled() {
+        binding.tiltSettingsButton.isEnabled = binding.perspectiveSwitch.isChecked ||
+            (binding.depthRow.visibility == View.VISIBLE && binding.depthSwitch.isChecked)
+    }
+
+    private fun showDepthSettings() {
+        val padding = (20f * resources.displayMetrics.density).roundToInt()
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(padding, padding, padding, padding)
+        }
+        fun addSlider(label: Int, key: String, initial: Int, upperBound: Int) {
+            val text = TextView(this).apply { setTextColor(getColor(R.color.text_primary)) }
+            val slider = SeekBar(this).apply {
+                max = upperBound
+                progress = prefs.getInt(key, initial).coerceIn(0, max)
+            }
+            text.text = getString(label, slider.progress)
+            slider.contentDescription = text.text
+            slider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    text.text = getString(label, progress)
+                    slider.contentDescription = text.text
+                    prefs.edit().putInt(key, progress).apply()
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            })
+            content.addView(text)
+            content.addView(slider)
+        }
+        addSlider(R.string.depth_strength, VideoWallpaperService.PREF_DEPTH_STRENGTH, 100, 250)
+        addSlider(R.string.depth_convergence, VideoWallpaperService.PREF_DEPTH_CONVERGENCE, 50, 100)
+        addSlider(R.string.depth_smoothing, VideoWallpaperService.PREF_DEPTH_SMOOTHING, 75, 95)
+        content.addView(CheckBox(this).apply {
+            setText(R.string.depth_diagnostic)
+            isChecked = prefs.getBoolean(VideoWallpaperService.PREF_DEPTH_DIAGNOSTIC, false)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean(VideoWallpaperService.PREF_DEPTH_DIAGNOSTIC, checked).apply()
+            }
+        })
+        content.addView(TextView(this).apply { setText(R.string.depth_settings_hint) })
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.depth_settings)
+            .setView(content)
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
     }
 
     private fun updateTiltSettingsLabel() {
@@ -263,7 +325,7 @@ class MainActivity : AppCompatActivity() {
             addView(hint)
         }
         MaterialAlertDialogBuilder(this)
-            .setTitle(R.string.perspective_zoom)
+            .setTitle(R.string.maximum_tilt)
             .setView(content)
             .setPositiveButton(android.R.string.ok, null)
             .show()
@@ -400,6 +462,8 @@ class MainActivity : AppCompatActivity() {
             }
 
             selectedVideoUri = uri
+            binding.depthRow.visibility = View.GONE
+            updateTiltButtonEnabled()
             if (persistSelection) {
                 prefs.edit().putString(VideoWallpaperService.Companion.PREF_VIDEO_URI, uri.toString()).apply()
             }
@@ -428,6 +492,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showVideoPreview(uri: Uri) {
+        binding.depthRow.visibility = View.GONE
+        updateTiltButtonEnabled()
+        Thread {
+            val compatible = DepthTracks.matches(applicationContext.contentResolver, uri)
+            runOnUiThread {
+                if (!isDestroyed && selectedVideoUri == uri && !showingGif) {
+                    binding.depthRow.visibility = if (compatible) View.VISIBLE else View.GONE
+                    updateTiltButtonEnabled()
+                }
+            }
+        }.start()
         showingGif = false
         gifPreview.stop()
         binding.previewGif.visibility = View.GONE

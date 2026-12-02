@@ -16,6 +16,12 @@ android {
     }
 
     buildTypes {
+        debug {
+            if (providers.gradleProperty("depthTrial").isPresent) {
+                applicationIdSuffix = ".depthtrial"
+                resValue("string", "app_name", "Video Wallpaper Depth Trial")
+            }
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

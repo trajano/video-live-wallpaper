@@ -25,4 +25,12 @@
     <string name="tilt_preset_extreme">Extreme (80°)</string>
     <string name="tilt_explanation">Tilt your phone to change the viewing angle. At extreme angles, the image may visibly stretch near edges. The effect appears on the wallpaper, not in the in-app preview.</string>
 
+    <string name="depth_effect">Depth effect</string>
+    <string name="depth_settings">Depth settings</string>
+    <string name="depth_strength">Strength %1$d%%</string>
+    <string name="depth_convergence">Convergence %1$d%%</string>
+    <string name="depth_smoothing">Sensor smoothing %1$d%%</string>
+    <string name="depth_diagnostic">Show decoded depth</string>
+    <string name="depth_settings_hint">Try the effect in the system wallpaper preview. High strength or tilt can stretch edges.</string>
+    <string name="maximum_tilt">Maximum tilt</string>
 </resources>
